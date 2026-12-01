@@ -287,8 +287,9 @@ pub enum Ink {
 /// Glyph outlines from a font's embedded sfnt program (`FontFile2`, or an OpenType `FontFile3`),
 /// so a caller can tell what a glyph draws rather than estimate it from the font's metrics.
 /// Simple fonts map codes to glyphs the way [`embedded_widths`] does; Type 0 fonts over a
-/// TrueType program go through `/CIDToGIDMap`. Bare CFF, Type 1 and Type 3 programs aren't read:
-/// their glyphs are [`Ink::Unknown`].
+/// TrueType program go through `/CIDToGIDMap`. A Type 3 font's glyphs are measured from their
+/// glyph descriptions ([`type3_inks`]). Bare CFF and Type 1 programs aren't read: their glyphs are
+/// [`Ink::Unknown`].
 #[derive(Clone, Debug)]
 pub struct GlyphInk {
     program: Vec<u8>,
@@ -304,6 +305,8 @@ enum Glyphs {
     Identity,
     /// Type 0: the glyph id for each CID, from a `/CIDToGIDMap` stream.
     Map(Vec<u16>),
+    /// Type 3: what each code's glyph description paints ([`type3_inks`]), measured once.
+    Type3(Vec<Ink>),
 }
 
 impl GlyphInk {
@@ -313,6 +316,9 @@ impl GlyphInk {
     pub fn from_dict(doc: &Document, font: &Dict, metrics: &Metrics, budget: &mut DecodeBudget) -> Option<Self> {
         use skrifa::instance::{LocationRef, Size};
         use skrifa::{GlyphId, MetadataProvider as _, raw::TableProvider as _};
+        if font.name(b"Subtype") == Some(b"Type3") {
+            return type3_inks(doc, font, budget).map(|inks| Self { program: Vec::new(), upem: 1.0, glyphs: Glyphs::Type3(inks) });
+        }
         let descendant = dict(doc, font.get(b"DescendantFonts").and_then(|o| doc.resolve(o).as_array().and_then(|a| a.first()).cloned()).as_ref());
         let descriptor = dict(doc, descendant.as_ref().unwrap_or(font).get(b"FontDescriptor"))?;
         // A composite font's glyphs are only mapped through /CIDToGIDMap, which applies to TrueType.
@@ -359,6 +365,7 @@ impl GlyphInk {
         use skrifa::outline::DrawSettings;
         use skrifa::{GlyphId, MetadataProvider as _};
         let glyph = match &self.glyphs {
+            Glyphs::Type3(inks) => return inks.get(code as usize).copied().unwrap_or(Ink::Unknown),
             Glyphs::Simple(table) => table.get(code as usize).copied().unwrap_or(0),
             Glyphs::Identity => metrics.cid(code),
             Glyphs::Map(map) => map.get(metrics.cid(code) as usize).map_or(0, |g| u32::from(*g)),
@@ -416,6 +423,60 @@ impl skrifa::outline::OutlinePen for BoundsPen {
         self.add(x, y);
     }
     fn close(&mut self) {}
+}
+
+/// What each code (0–255) of a Type 3 font draws, in text space per unit of font size, or `None`
+/// when the font has no `/CharProcs`. A Type 3 glyph's program is its glyph description, a content
+/// stream, so it is measured by [`painted_extent`] and put through the font's whole
+/// `/FontMatrix` (translation and skew included). The `d1` box a description declares is not
+/// used: it may be far larger than the glyph (Ghostscript declares ten em each way for glyphs
+/// under one em high). A code `/Differences` doesn't name, or whose description can't be read
+/// within the Type 3 limits, is [`Ink::Unknown`].
+fn type3_inks(doc: &Document, font: &Dict, budget: &mut DecodeBudget) -> Option<Vec<Ink>> {
+    let procs = dict(doc, font.get(b"CharProcs"))?;
+    let [a, b, c, d, e, f] = <[f64; 6]>::try_from(nums(doc, font.get(b"FontMatrix"))).ok()?;
+    let mut names: Vec<Option<Vec<u8>>> = vec![None; 256];
+    let encoding = dict(doc, font.get(b"Encoding"));
+    let diffs = encoding.as_ref().and_then(|e| e.get(b"Differences")).map(|d| doc.resolve(d));
+    let mut code: i64 = 0;
+    for item in diffs.as_deref().and_then(Object::as_array).into_iter().flatten() {
+        match &*doc.resolve(item) {
+            Object::Int(n) => code = *n,
+            Object::Name(name) => {
+                if let Some(slot) = usize::try_from(code).ok().and_then(|i| names.get_mut(i)) {
+                    *slot = Some(name.clone());
+                }
+                code = code.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    let mut inks = vec![Ink::Unknown; 256];
+    let mut left = MAX_TYPE3_FONT_BYTES;
+    let mut read = 0;
+    for (code, name) in names.iter().enumerate() {
+        let Some(name) = name else { continue };
+        if read >= MAX_TYPE3_GLYPHS || left == 0 {
+            break;
+        }
+        let Some(Object::Stream(s)) = procs.get(name).map(|p| (*doc.resolve(p)).clone()) else { continue };
+        read += 1;
+        let Ok(data) = budget.decode_within(&s, MAX_TYPE3_GLYPH_BYTES.min(left)) else { continue };
+        left = left.saturating_sub(data.len());
+        let Some(slot) = inks.get_mut(code) else { continue };
+        *slot = match painted_extent(&data) {
+            Painted::Nothing => Ink::Blank,
+            Painted::Unmeasured => Ink::Unknown,
+            Painted::Within([x0, y0, x1, y1]) => {
+                let pts = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].map(|(x, y)| (a * x + c * y + e, b * x + d * y + f));
+                let lo = |i: usize| pts.iter().map(|p| if i == 0 { p.0 } else { p.1 }).fold(f64::INFINITY, f64::min);
+                let hi = |i: usize| pts.iter().map(|p| if i == 0 { p.0 } else { p.1 }).fold(f64::NEG_INFINITY, f64::max);
+                let r = [lo(0), lo(1), hi(0), hi(1)];
+                if r.iter().all(|v| v.is_finite() && v.abs() <= MAX_TYPE3_EXTENT) { Ink::Box(r) } else { Ink::Unknown }
+            }
+        };
+    }
+    Some(inks)
 }
 
 /// What a Type 3 glyph description paints, in glyph space.
@@ -2488,17 +2549,45 @@ mod encoding_tests {
         }
     }
 
+    /// A Type 3 font as Ghostscript writes one: every glyph declares a `d1` box ten em each way,
+    /// its outline (scaled by `0.01 cm`) fills well under one em, and `/FontBBox` is upside down.
+    /// Each glyph's ink is what it fills, through the whole font matrix; a space is blank; a
+    /// stroke, whose width isn't measured, is unknown; a font without glyph descriptions has none.
     #[test]
-    fn a_type3_font_has_no_glyph_ink() {
-        let doc = Document::new_empty();
+    fn a_type3_glyph_is_as_large_as_what_it_fills() {
+        let mut doc = Document::new_empty();
+        let mut procs = Dict::new();
+        for (name, proc) in [
+            ("T", "1 0 -10 -10 10 10 d1\n0.01 0 0 0.01 0 0 cm\n23 0 m 23 59 l 2 59 l 2 71 l 59 71 l 59 0 l f\n"),
+            ("space", "1 0 -10 -10 10 10 d1\n"),
+            ("slash", "1 0 -10 -10 10 10 d1\n0.01 0 0 0.01 0 0 cm\n0.08 w 10 0 m 50 70 l S\n"),
+        ] {
+            let glyph = doc.add(pdfcraft_cos::Stream::flate(Dict::new(), proc.as_bytes()));
+            procs.set(name.as_bytes().to_vec(), Object::Ref(glyph));
+        }
+        let mut encoding = Dict::new();
+        encoding.set(
+            b"Differences".to_vec(),
+            Object::Array(vec![Object::Int(32), Object::name("space"), Object::Int(47), Object::name("slash"), Object::Int(84), Object::name("T")]),
+        );
         let mut font = Dict::new();
         font.set(b"Type".to_vec(), Object::name("Font"));
         font.set(b"Subtype".to_vec(), Object::name("Type3"));
-        font.set(b"FontBBox".to_vec(), Object::Array(vec![Object::Int(0), Object::Int(0), Object::Int(1000), Object::Int(1000)]));
-        font.set(b"FontMatrix".to_vec(), Object::Array([0.001, 0.0, 0.0, 0.001, 0.0, 0.0].map(Object::Real).to_vec()));
-        font.set(b"CharProcs".to_vec(), Object::Dict(Dict::new()));
+        font.set(b"FontBBox".to_vec(), Object::Array(vec![Object::Int(0), Object::Int(0), Object::Int(1), Object::Int(-1)]));
+        // Moved up a tenth of an em: the ink follows the whole matrix.
+        font.set(b"FontMatrix".to_vec(), Object::Array([1.0, 0.0, 0.0, 1.0, 0.0, 0.1].map(Object::Real).to_vec()));
+        font.set(b"Encoding".to_vec(), Object::Dict(encoding));
+        font.set(b"CharProcs".to_vec(), Object::Dict(procs));
         let metrics = Metrics::from_dict(&doc, &font);
-        assert!(GlyphInk::from_dict(&doc, &font, &metrics, &mut DecodeBudget::page()).is_none());
+        let ink = GlyphInk::from_dict(&doc, &font, &metrics, &mut DecodeBudget::page()).expect("a Type 3 font has glyph descriptions");
+        let Ink::Box([x0, y0, x1, y1]) = ink.ink(&metrics, u32::from(b'T')) else { panic!("T fills") };
+        assert!(x0 > 0.0 && x1 < 0.7, "as wide as the letter, inside its 1 em advance: {x0} {x1}");
+        assert!(y0 > 0.05 && y1 < 0.9 && y1 > 0.7, "as high as the letter, moved by the matrix: {y0} {y1}");
+        assert_eq!(ink.ink(&metrics, u32::from(b' ')), Ink::Blank);
+        assert_eq!(ink.ink(&metrics, u32::from(b'/')), Ink::Unknown, "a stroke's width isn't measured");
+        assert_eq!(ink.ink(&metrics, u32::from(b'A')), Ink::Unknown, "no glyph for the code");
+        font.remove(b"CharProcs");
+        assert!(GlyphInk::from_dict(&doc, &font, &Metrics::from_dict(&doc, &font), &mut DecodeBudget::page()).is_none());
     }
 }
 

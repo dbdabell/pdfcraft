@@ -7080,6 +7080,49 @@ fn a_membership_dictionary_with_an_indirect_type_is_evaluated() {
     ));
 }
 
+/// Three lines 12 pt apart in a Type 3 font as Ghostscript writes one from a printed page: every
+/// glyph declares a `d1` box ten em each way, its outline (under `0.01 cm`) fills 0.02–0.59 em
+/// across and 0–0.71 em up, and its 1 em width is kerned back to 0.6 em by `TJ`.
+fn ghostscript_type3_lines() -> Document {
+    let t3 = b"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 -1] /FontMatrix [1 0 0 1 0 0] \
+        /FirstChar 0 /LastChar 1 /Widths [1 1] /Encoding << /Type /Encoding /Differences [0 /g0 /g1] >> \
+        /CharProcs << /g0 8 0 R /g1 9 0 R >> >>";
+    let glyph = b"1 0 -10 -10 10 10 d1\n0.01 0 0 0.01 0 0 cm\n2 0 m\n2 71 l\n59 71 l\n59 0 l\nf\n";
+    let lines = b"BT /T3 10 Tf 100 200 Td [(\x00)400(\x01)400(\x00)400(\x01)] TJ 0 -12 Td [(\x00)400(\x01)400(\x00)400(\x01)] TJ 0 -12 Td [(\x00)400(\x01)400(\x00)400(\x01)] TJ ET";
+    pdf(vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /Font << /T3 5 0 R >> >> >>".to_vec(),
+        stream("", lines),
+        t3.to_vec(),
+        FONT.replace("95 0 R", "6 0 R").into_bytes(),
+        widths(),
+        stream("", glyph),
+        stream("", glyph),
+    ])
+}
+
+/// Type 3 glyphs are measured by what their descriptions fill, not by the font's metrics, which
+/// the `d1` boxes make twenty lines tall. A mark over the middle line that reaches 2.4 pt above
+/// its letters leaves the line above, whose one-em box it reached; and a mark that starts just
+/// after a letter's ink, inside its 1 em width, leaves that letter.
+#[test]
+fn type3_glyphs_are_measured_by_what_they_fill() {
+    let mut doc = ghostscript_type3_lines();
+    // The middle line's letters fill y 188 to 195.1; the line above starts at y 200.
+    let tall = [[99.0, 187.0, 125.0, 197.5]];
+    mark(&mut doc, 0, &tall, "");
+    assert_eq!(apply(&mut doc, None).unwrap().glyphs, 4, "the middle line only");
+    assert_eq!(under(&mut doc, 0, &[[99.0, 199.0, 125.0, 208.0]]), 4, "the line above stays");
+
+    let mut doc = ghostscript_type3_lines();
+    // The top line's first letter fills x 100.2 to 105.9, its 1 em width reaches x 110.
+    let after = [[107.0, 199.0, 125.0, 208.0]];
+    mark(&mut doc, 0, &after, "");
+    assert_eq!(apply(&mut doc, None).unwrap().glyphs, 3, "the three letters under the mark");
+    assert_eq!(under(&mut doc, 0, &[[99.0, 199.0, 106.5, 208.0]]), 1, "the letter before the mark stays");
+}
+
 /// An invisible OCR-style text layer drawn in a Type3 font (what the OCR output writes for
 /// characters beyond WinAnsi) is redacted like any other text: its glyphs are hit-tested by
 /// their real advances, removed, and the verifier passes.
